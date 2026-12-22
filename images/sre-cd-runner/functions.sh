@@ -86,11 +86,32 @@ build_and_push_image() {
     if ! tag_exists "${short_sha}" "${image_path}" "${image_package_path}"; then
         echo "🔨 Building and pushing Docker image: ${short_sha}${build_target:+ (target=${build_target})}"
         docker --version
-        local -a base_args=(build -t "${image_path}:${short_sha}")
+        # BUILDKIT_INLINE_CACHE embeds layer cache metadata in the pushed image,
+        # so the next build's --cache-from :latest can actually hit. Without it
+        # :latest carries no cache and every layer rebuilds on every deploy.
+        local -a base_args=(build -t "${image_path}:${short_sha}" --build-arg BUILDKIT_INLINE_CACHE=1)
         # Force target platform when DOCKER_BUILD_PLATFORM is set (e.g. linux/amd64
         # when building from Apple Silicon for Cloud Build VMs).
         [[ -n "${DOCKER_BUILD_PLATFORM:-}" ]] && base_args+=(--platform "${DOCKER_BUILD_PLATFORM}")
         [[ -n "${build_target}" ]] && base_args+=(--target "${build_target}")
+
+        # Inline cache only covers the final stage. Multi-stage Dockerfiles
+        # (builder + distroless runtime) need a registry cache with mode=max to
+        # reuse the builder layers (apt, dependency install), so try that first,
+        # keyed on a per-image :buildcache tag. Cache export needs BuildKit with
+        # the containerd image store; when the daemon lacks it buildx refuses
+        # up-front ("Cache export is not supported for the docker driver") and
+        # we fall through to the inline-cache build. DOCKER_CACHE_TO_REGISTRY=false
+        # skips the attempt.
+        local cache_ref="${image_path}:buildcache"
+        local -a cache_args=(--cache-from "type=registry,ref=${image_path}:latest")
+        local -a cache_to_args=()
+        if [[ "${DOCKER_CACHE_TO_REGISTRY:-true}" == "true" ]]; then
+            cache_to_args=(--cache-to "type=registry,ref=${cache_ref},mode=max")
+            if tag_exists "buildcache" "${image_path}" "${image_package_path}"; then
+                cache_args+=(--cache-from "type=registry,ref=${cache_ref}")
+            fi
+        fi
 
         # Try with --cache-from when :latest exists in the registry. Some
         # Docker-compatible CLIs (Apple `container`, certain Buildx-only
@@ -98,7 +119,9 @@ build_and_push_image() {
         # build in that case so the runner image can always be built.
         local built=0
         if tag_exists "latest" "${image_path}" "${image_package_path}"; then
-            if docker "${base_args[@]}" --cache-from "type=registry,ref=${image_path}:latest" .; then
+            if (( ${#cache_to_args[@]} )) && docker "${base_args[@]}" "${cache_args[@]}" "${cache_to_args[@]}" .; then
+                built=1
+            elif docker "${base_args[@]}" "${cache_args[@]}" .; then
                 built=1
             elif docker "${base_args[@]}" --cache-from "${image_path}:latest" .; then
                 built=1
