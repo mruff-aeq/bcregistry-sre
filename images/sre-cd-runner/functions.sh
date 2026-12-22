@@ -278,14 +278,60 @@ generate_secrets_file() {
     # Set environment variable for vault file
     export APP_ENV="${env}"
 
-    # Remove empty lines and comment lines (lines starting with #)
-    awk 'NF && $1 !~ /^#/' "${file_path}" > ./devops/vaults.env.tmp
-    if ! op inject -f -i ./devops/vaults.env.tmp -o ./devops/vaults."${env}"; then
+    # Remove empty lines and comment lines (lines starting with #).
+    # The scratch file is per-env so generate_manifests can run several
+    # environments concurrently without them overwriting each other's input.
+    local tmp_file="./devops/vaults.${env}.tmp"
+    awk 'NF && $1 !~ /^#/' "${file_path}" > "${tmp_file}"
+    if ! op inject -f -i "${tmp_file}" -o ./devops/vaults."${env}"; then
+        rm -f "${tmp_file}"
         echo "❌ Error: Failed to generate secrets via 1Password vault." >&2
         return 1
     fi
+    rm -f "${tmp_file}"
     # Remove lines where the value is just a hyphen (e.g., MY_VAR=-)
     sed -i '/^[A-Za-z_][A-Za-z0-9_]*="-"[[:space:]]*$/d' ./devops/vaults."${env}"
+}
+
+# Generate the manifests for several environments at once.
+#   generate_manifests <service_type> <app_name> <env_name>...
+# Each generate_manifest call spends most of its time in `op inject`, one
+# 1Password Connect round-trip per reference, so the environments are resolved
+# in parallel subshells (their exported APP_ENV/VAL/... never leak into each
+# other or the caller). Output is captured per environment and replayed in
+# order so the build log stays readable. Fails if any environment fails.
+generate_manifests() {
+    local service_type="$1"
+    local app_name="$2"
+    shift 2
+    local -a env_names=("$@")
+
+    if [[ -z "${service_type}" || -z "${app_name}" || ${#env_names[@]} -eq 0 ]]; then
+        echo "❌ service_type, app_name or env_names is not set." >&2
+        return 1
+    fi
+
+    local log_dir
+    log_dir=$(mktemp -d)
+    local -a pids=()
+    local env_name
+    echo "🛠️ Generating ${service_type} manifests in parallel for: ${env_names[*]}"
+    for env_name in "${env_names[@]}"; do
+        ( generate_manifest "${service_type}" "${env_name}" "${app_name}" ) \
+            > "${log_dir}/${env_name}.log" 2>&1 &
+        pids+=("$!")
+    done
+
+    local status=0 i
+    for i in "${!env_names[@]}"; do
+        if ! wait "${pids[$i]}"; then
+            status=1
+            echo "❌ Manifest generation failed for environment: ${env_names[$i]}" >&2
+        fi
+        cat "${log_dir}/${env_names[$i]}.log"
+    done
+    rm -rf "${log_dir}"
+    return "${status}"
 }
 
 # Generate manifest for each environment

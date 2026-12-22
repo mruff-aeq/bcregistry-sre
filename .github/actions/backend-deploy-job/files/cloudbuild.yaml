@@ -83,9 +83,16 @@ steps:
               echo "🛠️ Updating Cloud Deploy manifest for pipeline: ${_DEPLOYMENT_PIPELINE}"
               yq e '.metadata.name = env(_DEPLOYMENT_PIPELINE)' -i "./devops/gcp/clouddeploy.yaml"
 
-              for env_name in "${targets[@]}"; do
-                  generate_manifest "job" "${env_name}" "${_APP_NAME}"
-              done
+              # Resolve the per-environment secrets/manifests concurrently when the
+              # runner provides generate_manifests (sre-cd-runner >= 1.2.5); older
+              # runners share one scratch file across environments, so keep them serial.
+              if declare -F generate_manifests >/dev/null 2>&1; then
+                  generate_manifests "job" "${_APP_NAME}" "${targets[@]}"
+              else
+                  for env_name in "${targets[@]}"; do
+                      generate_manifest "job" "${env_name}" "${_APP_NAME}"
+                  done
+              fi
 
               remove_unused_deployments "${_DEPLOY_FULL_DEPLOYMENT_ENVS}" "${_DEPLOYMENT_ENVS}" "${project_name}"
           fi

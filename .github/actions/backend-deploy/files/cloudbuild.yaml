@@ -88,9 +88,16 @@ steps:
                 yq e 'del(.spec.template.spec.containers[] | select(.name == "cloud-sql-proxy"))' -i "./devops/gcp/k8s/service.template.yaml"
             fi
 
-            for env_name in "${targets[@]}"; do
-                generate_manifest "service" "${env_name}" "${_APP_NAME}"
-            done
+            # Resolve the per-environment secrets/manifests concurrently when the
+            # runner provides generate_manifests (sre-cd-runner >= 1.2.5); older
+            # runners share one scratch file across environments, so keep them serial.
+            if declare -F generate_manifests >/dev/null 2>&1; then
+                generate_manifests "service" "${_APP_NAME}" "${targets[@]}"
+            else
+                for env_name in "${targets[@]}"; do
+                    generate_manifest "service" "${env_name}" "${_APP_NAME}"
+                done
+            fi
 
             remove_unused_deployments "${_DEPLOY_FULL_DEPLOYMENT_ENVS}" "${_DEPLOYMENT_ENVS}" "${project_name}"
         fi
